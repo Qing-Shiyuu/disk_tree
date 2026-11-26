@@ -1,0 +1,12 @@
+# Build artifacts
+build/
+build-*/
+*.dSYM/
+compile_commands.json
+
+# macOS
+.DS_Store
+
+# IDE
+.vscode/
+.idea/
