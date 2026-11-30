@@ -230,6 +230,32 @@ void print_tree(const disk_tree::Node& root, const CliOptions& opts) {
     print_children(root, "", 1, opts);
 }
 
+struct TreeStats {
+    std::size_t files = 0;
+    std::size_t dirs = 0;
+    std::size_t symlinks = 0;
+    std::size_t others = 0;
+
+    std::size_t total() const {
+        return files + dirs + symlinks + others;
+    }
+};
+
+void collect_stats(const disk_tree::Node& node, TreeStats& stats){
+    switch(node.type){
+        case disk_tree::EntryType::File: stats.files++; break;
+        case disk_tree::EntryType::Directory: stats.dirs++; break;
+        case disk_tree::EntryType::Symlink: stats.symlinks++; break;
+        default: stats.others++; break;
+    }
+
+    for(const auto& child : node.children){
+        collect_stats(*child, stats);
+    }
+}
+
+
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -246,15 +272,33 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
-    const auto start = std::chrono::steady_clock::now();
+    const auto t0 = std::chrono::steady_clock::now();
     auto result = disk_tree::scan_path(opts.target_path);
+    const auto t1 = std::chrono::steady_clock::now();
     disk_tree::sort_tree(result.node);
-    const auto end = std::chrono::steady_clock::now();
+    const auto t2 = std::chrono::steady_clock::now();
 
     print_tree(result.node, opts);
 
-    const double elapsed_ms = std::chrono::duration<double, std::milli>(end - start).count();
-    std::cout << "\nScan completed in " << format_duration_ms(elapsed_ms) << "\n";
+    TreeStats stats;
+    collect_stats(result.node, stats);
+
+    const double scan_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    const double sort_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+    const double total_ms = scan_ms + sort_ms;
+    const double entries_per_sec = (total_ms > 0.0)
+        ? (static_cast<double>(stats.total()) / (total_ms / 1000.0))
+        : 0.0;
+
+    std::cout << "\nScanned " << stats.total() << " entries ("
+              << stats.files << " files, "
+              << stats.dirs << " dirs, "
+              << stats.symlinks << " symlinks, "
+              << stats.others << " others)\n"
+              << "Time: scan " << format_duration_ms(scan_ms)
+              << ", sort " << format_duration_ms(sort_ms)
+              << ", total " << format_duration_ms(total_ms)
+              << " (" << static_cast<std::uintmax_t>(entries_per_sec) << " entries/s)\n";
 
     if (!result.errors.empty()) {
         std::cerr << "\nErrors (" << result.errors.size() << "):\n";
