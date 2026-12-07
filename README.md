@@ -2,22 +2,25 @@
 
 A high-performance, cross-platform C++17 disk usage tree scanner.
 
-## Current Status (v1)
+## Current Status (v2)
 
-- **Fast POSIX Scanning Engine (macOS / Linux)**: Uses `opendir` / `readdir` (`d_type`) and `fstatat` relative to the open directory descriptor to eliminate redundant `stat` syscalls and repeated path walks, while keeping at most one open directory file descriptor via RAII (`DirHandle`).
+- **Flat Arena Memory Layout (`DiskTree`)**: Packs all nodes into a contiguous `std::vector<Node>` (48 bytes/node on macOS libc++, short filenames via SSO) and all child links into a shared `std::vector<NodeId>` indexed by 4-byte `NodeId`s — eliminating per-node heap allocations, pointer chasing, and redundant full-path strings.
+- **Fast POSIX Scanning Engine (macOS / Linux)**: Uses `opendir` / `readdir` (`d_type`) and `fstatat` relative to the open directory descriptor to minimize syscalls, keeping at most one open directory file descriptor via RAII (`DirHandle`).
+- **Non-Recursive Linear Sort & Stats**: Sorts each directory's disjoint slice in `children` in a single flat pass (7.3x faster than `v1`), with on-demand `DiskTree::full_path(NodeId)` reconstruction.
 - **Portable Fallback**: Retains a `std::filesystem` implementation for Windows (`#else` / `-DDISK_TREE_USE_STD_FS`).
 - **Safe & Resilient**: Skips symlinks by policy (avoids cycles and double counting), handles permission errors without aborting, and propagates `[partial]` completion status upward with structured `ScanError` records.
 - **Rich CLI**: Box-drawing tree output, human-readable sizes, parent-relative percentages, `--max-depth` / `--top` truncation with folded summaries, per-phase timing (`scan` vs `sort`), and throughput reporting.
-- **Decoupled Core Library**: `disk_tree_core` has zero terminal/UI dependencies, ready for future Qt GUI, MCP server, and unit test targets.
+- **Decoupled Core Library**: `disk_tree_core` has zero terminal/UI dependencies, ready for future multi-threading (`v3`), unit tests, Qt GUI, and MCP server targets.
 
-## Performance Snapshot (v1 vs v0)
+## Performance Snapshot (v0 vs v1 vs v2)
 
-Interleaved ABAB benchmark on `/opt/homebrew/Cellar` (`90,915 entries`, `2.0 GB`, macOS Release `-O3`, warm VFS cache):
+Three-way interleaved benchmark on `/opt/homebrew/Cellar` (`90,915 entries`, `2.0 GB`, macOS Release `-O3`, warm VFS cache):
 
-| Version | Scan Time | Total Wall Time | Throughput | Instructions Retired | Peak RSS |
-|---|---|---|---|---|---|
-| `v0` (`std::filesystem`) | `703.10 ms` | `0.73 s` (`0.64 s` sys) | `124k entries/s` | `7.80B` | `16.9 MB` |
-| `v1` (POSIX fast path) | **`443.25 ms`** | **`0.48 s`** (`0.40 s` sys) | **`192k entries/s`** | **`4.54B` (-42%)** | `16.5 MB` |
+| Version | Scan Time | Sort Time | User / Sys CPU | Total Wall Time | Throughput | Peak Footprint |
+|---|---|---|---|---|---|---|
+| `v0` (`std::filesystem`) | `767.49 ms` | `28.71 ms` | `0.08 s / 0.71 s` | `0.80 s` | `114k entries/s` | `17.65 MB` |
+| `v1` (POSIX + pointer tree) | `497.78 ms` | `28.32 ms` | `0.06 s / 0.45 s` | `0.53 s` | `173k entries/s` | `17.38 MB` |
+| `v2` (POSIX + flat arena) | **`478.05 ms`** | **`3.88 ms`** | **`0.02 s / 0.45 s`** | **`0.48 s`** | **`189k entries/s`** | **`11.55 MB`** |
 
 ## Build
 
@@ -68,3 +71,4 @@ Example:
 
 - [v0 — Portable C++17 Baseline & CLI Architecture](docs/v0.md)
 - [v1 — POSIX Fast-Path Scanner & ABAB Benchmark](docs/v1.md)
+- [v2 — Flat Arena Node Pool, Short Filenames & Non-Recursive Sort](docs/v2.md)

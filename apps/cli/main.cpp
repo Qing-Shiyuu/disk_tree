@@ -154,62 +154,72 @@ std::string format_duration_ms(double elapsed_ms) {
 }
 
 void print_children(
-    const disk_tree::Node& parent,
+    const disk_tree::DiskTree& tree,
+    disk_tree::NodeId parent_id,
     const std::string& child_prefix,
     std::size_t child_depth,
     const CliOptions& opts
 );
 
 void print_node(
-    const disk_tree::Node& node,
+    const disk_tree::DiskTree& tree,
+    disk_tree::NodeId node_id,
     const std::string& prefix,
     bool is_last,
     std::uintmax_t parent_bytes,
     std::size_t depth,
     const CliOptions& opts
 ) {
+    // Tree is read-only during printing, so taking a const reference is safe.
+    const auto& node = tree.nodes[node_id];
+
     std::cout << prefix
               << (is_last ? "└── " : "├── ")
               << entry_type_to_string(node.type) << " "
-              << node.path.filename().string() << " - "
+              << node.name << " - "
               << format_size(node.bytes)
               << " (" << format_percent(node.bytes, parent_bytes) << ")"
               << (node.is_completed ? "" : " [partial]")
               << "\n";
 
     const std::string next_prefix = prefix + (is_last ? "    " : "│   ");
-    print_children(node, next_prefix, depth + 1, opts);
+    print_children(tree, node_id, next_prefix, depth + 1, opts);
 }
 
 void print_children(
-    const disk_tree::Node& parent,
+    const disk_tree::DiskTree& tree,
+    disk_tree::NodeId parent_id,
     const std::string& child_prefix,
     std::size_t child_depth,
     const CliOptions& opts
 ) {
-    if (parent.children.empty()) {
+    const auto& parent = tree.nodes[parent_id];
+    if (parent.children_count == 0) {
         return;
     }
     if (opts.max_depth && child_depth > *opts.max_depth) {
         return;
     }
 
-    const std::size_t total_count = parent.children.size();
+    const std::size_t total_count = parent.children_count;
     const std::size_t shown_count = opts.top_n
         ? std::min(total_count, *opts.top_n)
         : total_count;
     const bool has_hidden = shown_count < total_count;
 
+    // Direct child IDs are stored contiguously in tree.children[children_offset .. +children_count).
     for (std::size_t i = 0; i < shown_count; ++i) {
+        const disk_tree::NodeId child_id = tree.children[parent.children_offset + i];
         const bool is_last = !has_hidden && (i + 1 == shown_count);
-        print_node(*parent.children[i], child_prefix, is_last, parent.bytes, child_depth, opts);
+        print_node(tree, child_id, child_prefix, is_last, parent.bytes, child_depth, opts);
     }
 
     if (has_hidden) {
         const std::size_t hidden_count = total_count - shown_count;
         std::uintmax_t hidden_bytes = 0;
         for (std::size_t i = shown_count; i < total_count; ++i) {
-            hidden_bytes += parent.children[i]->bytes;
+            const disk_tree::NodeId child_id = tree.children[parent.children_offset + i];
+            hidden_bytes += tree.nodes[child_id].bytes;
         }
 
         std::cout << child_prefix
@@ -220,14 +230,20 @@ void print_children(
     }
 }
 
-void print_tree(const disk_tree::Node& root, const CliOptions& opts) {
+void print_tree(const disk_tree::DiskTree& tree, const CliOptions& opts) {
+    if (tree.empty()) {
+        return;
+    }
+
+    // Node 0 is always the root; its full display path lives in tree.root_path.
+    const auto& root = tree.nodes[0];
     std::cout << entry_type_to_string(root.type) << " "
-              << root.path.string() << " - "
+              << tree.root_path.string() << " - "
               << format_size(root.bytes)
               << (root.is_completed ? "" : " [partial]")
               << "\n";
 
-    print_children(root, "", 1, opts);
+    print_children(tree, 0, "", 1, opts);
 }
 
 struct TreeStats {
@@ -241,17 +257,18 @@ struct TreeStats {
     }
 };
 
-void collect_stats(const disk_tree::Node& node, TreeStats& stats){
-    switch(node.type){
-        case disk_tree::EntryType::File: stats.files++; break;
-        case disk_tree::EntryType::Directory: stats.dirs++; break;
-        case disk_tree::EntryType::Symlink: stats.symlinks++; break;
-        default: stats.others++; break;
+// Flat linear scan over the arena; no recursion needed.
+TreeStats collect_stats(const disk_tree::DiskTree& tree) {
+    TreeStats stats;
+    for (const auto& node : tree.nodes) {
+        switch (node.type) {
+            case disk_tree::EntryType::File:      stats.files++; break;
+            case disk_tree::EntryType::Directory: stats.dirs++; break;
+            case disk_tree::EntryType::Symlink:   stats.symlinks++; break;
+            default:                              stats.others++; break;
+        }
     }
-
-    for(const auto& child : node.children){
-        collect_stats(*child, stats);
-    }
+    return stats;
 }
 
 
@@ -275,13 +292,12 @@ int main(int argc, char* argv[]) {
     const auto t0 = std::chrono::steady_clock::now();
     auto result = disk_tree::scan_path(opts.target_path);
     const auto t1 = std::chrono::steady_clock::now();
-    disk_tree::sort_tree(result.node);
+    disk_tree::sort_tree(result.disk_tree);
     const auto t2 = std::chrono::steady_clock::now();
 
-    print_tree(result.node, opts);
+    print_tree(result.disk_tree, opts);
 
-    TreeStats stats;
-    collect_stats(result.node, stats);
+    const TreeStats stats = collect_stats(result.disk_tree);
 
     const double scan_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     const double sort_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();

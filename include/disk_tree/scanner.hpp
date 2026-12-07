@@ -15,12 +15,12 @@ struct ScanError {
 };
 
 struct ScanResult {
-    Node node;
+    DiskTree disk_tree;
     std::vector<ScanError> errors;
 };
 
 ScanResult scan_path(const std::filesystem::path& path);
-void sort_tree(Node& node);
+void sort_tree(DiskTree& disk_tree);
 
 
 } // namespace disk_tree

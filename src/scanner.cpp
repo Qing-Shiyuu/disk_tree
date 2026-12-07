@@ -1,10 +1,9 @@
 #include "disk_tree/scanner.hpp"
-
 #include <algorithm>
-#include <memory>
+#include <cstddef>
+#include <string_view>
 #include <system_error>
 #include <utility>
-
 #if !defined(_WIN32) && !defined(DISK_TREE_USE_STD_FS)
 #include <cerrno>
 #include <cstring>
@@ -13,25 +12,47 @@
 #include <sys/stat.h>
 #endif
 
+
 namespace disk_tree {
 
-namespace {
-
+namespace{
+        
 namespace fs = std::filesystem;
 
+// Append a new node to the arena and return its stable NodeId (index in nodes).
+// Note: push_back() may reallocate disk_tree.nodes, invalidating any prior Node&.
+NodeId add_node(
+    DiskTree& disk_tree,
+    NodeId parent_id,
+    std::string name,
+    EntryType type,
+    std::uintmax_t bytes = 0,
+    bool is_completed = false
+) {
+    const NodeId node_id = static_cast<NodeId>(disk_tree.nodes.size());
+    Node node;
+    node.name = std::move(name);
+    node.bytes = bytes;
+    node.parent_id = parent_id;
+    node.type = type;
+    node.is_completed = is_completed;
+    disk_tree.nodes.push_back(std::move(node));
+    return node_id;
+}
+
 void report_error(
-    Node& node,
+    DiskTree& disk_tree,
+    NodeId node_id,
     std::vector<ScanError>& errors,
-    const fs::path& path,
+    const std::filesystem::path& path,
     const std::error_code& ec,
     const std::string& operation
 ) {
     errors.push_back({path, ec, operation});
-    node.is_completed = false;
+    disk_tree.nodes[node_id].is_completed = false;
 }
 
 #if !defined(_WIN32) && !defined(DISK_TREE_USE_STD_FS)
-
 // ============================================================================
 // POSIX fast-path scanner (macOS / Linux)
 // Uses readdir() d_type to avoid stat() on directories and symlinks, and
@@ -39,24 +60,22 @@ void report_error(
 // ============================================================================
 
 std::error_code make_errno_ec(int err) {
-    return std::error_code(err, std::system_category());
+    return std::error_code(err, std::generic_category());
 }
 
-std::uintmax_t safe_stat_size(const struct stat& st) {
-    return st.st_size > 0 ? static_cast<std::uintmax_t>(st.st_size) : 0;
+std::uintmax_t safe_st_size(const struct stat& st) {
+    return st.st_size >= 0 ? static_cast<std::uintmax_t>(st.st_size) : 0;
 }
 
 // RAII wrapper around POSIX DIR* to guarantee closedir() on all exit paths.
 class DirHandle {
 public:
     explicit DirHandle(DIR* dir) : dir_(dir) {}
-
     ~DirHandle() {
         if (dir_ != nullptr) {
             ::closedir(dir_);
         }
     }
-
     DirHandle(const DirHandle&) = delete;
     DirHandle& operator=(const DirHandle&) = delete;
 
@@ -67,22 +86,25 @@ private:
     DIR* dir_;
 };
 
-Node scan_directory_posix(const fs::path& dir_path, std::vector<ScanError>& errors) {
-    Node node;
-    node.path = dir_path;
-    node.type = EntryType::Directory;
-
+void scan_directory_posix(
+    DiskTree& disk_tree,
+    NodeId dir_id,
+    const fs::path& dir_path,
+    std::vector<ScanError>& errors
+) {
+    std::uintmax_t total_bytes = 0;
     bool all_ok = true;
-    // Collect child directories first so the current DIR* handle can be closed
-    // before recursing, keeping at most one open directory fd per call stack.
-    std::vector<fs::path> subdirs;
+
+    // Append all direct children contiguously to disk_tree.children before recursing.
+    // No other directory writes to disk_tree.children while this readdir() loop runs.
+    const std::uint32_t children_offset = static_cast<std::uint32_t>(disk_tree.children.size());
 
     {
         DirHandle dir(::opendir(dir_path.c_str()));
         if (!dir) {
             const int err = errno;
-            report_error(node, errors, dir_path, make_errno_ec(err), "open_directory");
-            return node;
+            report_error(disk_tree, dir_id, errors, dir_path, make_errno_ec(err), "open_directory");
+            return;
         }
 
         const int dir_fd = ::dirfd(dir.get());
@@ -94,7 +116,7 @@ Node scan_directory_posix(const fs::path& dir_path, std::vector<ScanError>& erro
             if (ent == nullptr) {
                 if (errno != 0) {
                     const int err = errno;
-                    report_error(node, errors, dir_path, make_errno_ec(err), "read_directory");
+                    report_error(disk_tree, dir_id, errors, dir_path, make_errno_ec(err), "read_directory");
                     all_ok = false;
                 }
                 break;
@@ -105,210 +127,248 @@ Node scan_directory_posix(const fs::path& dir_path, std::vector<ScanError>& erro
                 continue;
             }
 
-            const fs::path child_path = dir_path / name;
-
             if (ent->d_type == DT_LNK) {
                 // Symlinks are skipped by policy (avoid cycles and double counting).
-                auto child = std::make_unique<Node>();
-                child->path = child_path;
-                child->type = EntryType::Symlink;
-                child->is_completed = true;
-                node.children.push_back(std::move(child));
+                const NodeId child_id = add_node(disk_tree, dir_id, name, EntryType::Symlink, 0, true);
+                disk_tree.children.push_back(child_id);
             } else if (ent->d_type == DT_DIR) {
-                subdirs.push_back(child_path);
+                // Register subdirectory placeholder now; recurse after DirHandle closes.
+                const NodeId child_id = add_node(disk_tree, dir_id, name, EntryType::Directory, 0, false);
+                disk_tree.children.push_back(child_id);
             } else if (ent->d_type == DT_REG) {
-                auto child = std::make_unique<Node>();
-                child->path = child_path;
-                child->type = EntryType::File;
-
                 struct stat st {};
                 if (::fstatat(dir_fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
                     const int err = errno;
-                    report_error(*child, errors, child_path, make_errno_ec(err), "fstatat");
+                    const NodeId child_id = add_node(disk_tree, dir_id, name, EntryType::File, 0, false);
+                    report_error(disk_tree, child_id, errors, dir_path / name, make_errno_ec(err), "fstatat");
+                    disk_tree.children.push_back(child_id);
                     all_ok = false;
                 } else {
-                    child->bytes = safe_stat_size(st);
-                    child->is_completed = true;
-                    node.bytes += child->bytes;
+                    const std::uintmax_t file_size = safe_st_size(st);
+                    const NodeId child_id = add_node(disk_tree, dir_id, name, EntryType::File, file_size, true);
+                    disk_tree.children.push_back(child_id);
+                    total_bytes += file_size;
                 }
-                node.children.push_back(std::move(child));
             } else if (ent->d_type == DT_UNKNOWN) {
                 // Fallback for filesystems that do not populate d_type.
                 struct stat st {};
                 if (::fstatat(dir_fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
                     const int err = errno;
-                    auto child = std::make_unique<Node>();
-                    child->path = child_path;
-                    report_error(*child, errors, child_path, make_errno_ec(err), "fstatat");
+                    const NodeId child_id = add_node(disk_tree, dir_id, name, EntryType::Unknown, 0, false);
+                    report_error(disk_tree, child_id, errors, dir_path / name, make_errno_ec(err), "fstatat");
+                    disk_tree.children.push_back(child_id);
                     all_ok = false;
-                    node.children.push_back(std::move(child));
                 } else if (S_ISLNK(st.st_mode)) {
-                    auto child = std::make_unique<Node>();
-                    child->path = child_path;
-                    child->type = EntryType::Symlink;
-                    child->is_completed = true;
-                    node.children.push_back(std::move(child));
+                    const NodeId child_id = add_node(disk_tree, dir_id, name, EntryType::Symlink, 0, true);
+                    disk_tree.children.push_back(child_id);
                 } else if (S_ISDIR(st.st_mode)) {
-                    subdirs.push_back(child_path);
+                    const NodeId child_id = add_node(disk_tree, dir_id, name, EntryType::Directory, 0, false);
+                    disk_tree.children.push_back(child_id);
                 } else if (S_ISREG(st.st_mode)) {
-                    auto child = std::make_unique<Node>();
-                    child->path = child_path;
-                    child->type = EntryType::File;
-                    child->bytes = safe_stat_size(st);
-                    child->is_completed = true;
-                    node.bytes += child->bytes;
-                    node.children.push_back(std::move(child));
+                    const std::uintmax_t file_size = safe_st_size(st);
+                    const NodeId child_id = add_node(disk_tree, dir_id, name, EntryType::File, file_size, true);
+                    disk_tree.children.push_back(child_id);
+                    total_bytes += file_size;
                 } else {
-                    auto child = std::make_unique<Node>();
-                    child->path = child_path;
-                    child->type = EntryType::Other;
-                    child->is_completed = true;
-                    node.children.push_back(std::move(child));
+                    const NodeId child_id = add_node(disk_tree, dir_id, name, EntryType::Other, 0, true);
+                    disk_tree.children.push_back(child_id);
                 }
             } else {
                 // Known non-regular special entries (FIFO, socket, device) need no stat().
-                auto child = std::make_unique<Node>();
-                child->path = child_path;
-                child->type = EntryType::Other;
-                child->is_completed = true;
-                node.children.push_back(std::move(child));
+                const NodeId child_id = add_node(disk_tree, dir_id, name, EntryType::Other, 0, true);
+                disk_tree.children.push_back(child_id);
             }
         }
-    } // DirHandle closes the directory fd here before recursing into subdirs.
+    } // DirHandle closes the directory fd here before recursing into subdirectories.
 
-    for (const auto& subdir : subdirs) {
-        Node child_node = scan_directory_posix(subdir, errors);
-        node.bytes += child_node.bytes;
-        if (!child_node.is_completed) {
+    const std::uint32_t children_count =
+        static_cast<std::uint32_t>(disk_tree.children.size()) - children_offset;
+    disk_tree.nodes[dir_id].children_offset = children_offset;
+    disk_tree.nodes[dir_id].children_count = children_count;
+
+    // Recurse into direct subdirectories. Always index by offset + i and NodeId because
+    // recursive scans may reallocate both disk_tree.children and disk_tree.nodes.
+    for (std::uint32_t i = 0; i < children_count; ++i) {
+        const NodeId child_id = disk_tree.children[children_offset + i];
+        if (disk_tree.nodes[child_id].type != EntryType::Directory) {
+            continue;
+        }
+
+        const fs::path subdir_path = dir_path / disk_tree.nodes[child_id].name;
+        scan_directory_posix(disk_tree, child_id, subdir_path, errors);
+        total_bytes += disk_tree.nodes[child_id].bytes;
+        if (!disk_tree.nodes[child_id].is_completed) {
             all_ok = false;
         }
-        node.children.push_back(std::make_unique<Node>(std::move(child_node)));
     }
 
-    node.is_completed = all_ok;
-    return node;
+    disk_tree.nodes[dir_id].bytes = total_bytes;
+    disk_tree.nodes[dir_id].is_completed = all_ok;
 }
 
-Node scan_root_posix(const fs::path& path, std::vector<ScanError>& errors) {
-    Node node;
-    node.path = path;
+// Entry point for POSIX scan: single lstat() retrieves both entry type and file size.
+void scan_root_posix(
+    DiskTree& disk_tree,
+    const fs::path& path,
+    std::vector<ScanError>& errors
+){
+    const NodeId root_id = add_node(disk_tree, kInvalidNode, "", EntryType::Unknown);
 
-    // Single lstat() on the root path retrieves both entry type and file size.
     struct stat st {};
-    if (::lstat(path.c_str(), &st) != 0) {
+    if(::lstat(path.c_str(), &st) != 0){
         const int err = errno;
-        report_error(node, errors, path, make_errno_ec(err), "lstat");
-        return node;
+        report_error(disk_tree, root_id, errors, path, make_errno_ec(err), "lstat");
+        return;
     }
 
-    if (S_ISLNK(st.st_mode)) {
-        node.type = EntryType::Symlink;
-        node.is_completed = true;
-    } else if (S_ISREG(st.st_mode)) {
-        node.type = EntryType::File;
-        node.bytes = safe_stat_size(st);
-        node.is_completed = true;
-    } else if (S_ISDIR(st.st_mode)) {
-        return scan_directory_posix(path, errors);
+    if(S_ISLNK(st.st_mode)){
+        disk_tree.nodes[root_id].type = EntryType::Symlink;
+        disk_tree.nodes[root_id].is_completed = true;
+    } else if(S_ISDIR(st.st_mode)){
+        disk_tree.nodes[root_id].type = EntryType::Directory;
+        scan_directory_posix(disk_tree, root_id, path, errors);
+    } else if(S_ISREG(st.st_mode)){
+        disk_tree.nodes[root_id].type = EntryType::File;
+        disk_tree.nodes[root_id].bytes = safe_st_size(st);
+        disk_tree.nodes[root_id].is_completed = true;
     } else {
-        node.type = EntryType::Other;
-        node.is_completed = true;
+        disk_tree.nodes[root_id].type = EntryType::Other;
+        disk_tree.nodes[root_id].is_completed = true;
     }
-
-    return node;
 }
+
 
 #else
 
-// ============================================================================
-// Portable std::filesystem fallback (Windows and other non-POSIX platforms)
-// ============================================================================
-
-Node scan_entry(const fs::path& path, std::vector<ScanError>& errors) {
+void scan_entry_std_fs(
+    DiskTree& disk_tree,
+    NodeId node_id,
+    const fs::path& path,
+    std::vector<ScanError>& errors
+) {
     std::error_code ec;
-    Node node;
-    node.path = path;
-
     const fs::file_status st = fs::symlink_status(path, ec);
     if (ec) {
-        report_error(node, errors, path, ec, "symlink_status");
-        return node;
+        report_error(disk_tree, node_id, errors, path, ec, "symlink_status");
+        return;
     }
 
     if (fs::is_symlink(st)) {
-        // Symlinks are skipped by policy (avoid cycles and double counting).
-        node.type = EntryType::Symlink;
-        node.is_completed = true;
+        disk_tree.nodes[node_id].type = EntryType::Symlink;
+        disk_tree.nodes[node_id].is_completed = true;
     } else if (fs::is_regular_file(st)) {
-        node.type = EntryType::File;
+        disk_tree.nodes[node_id].type = EntryType::File;
         const auto file_size = fs::file_size(path, ec);
         if (ec) {
-            report_error(node, errors, path, ec, "file_size");
-            return node;
+            report_error(disk_tree, node_id, errors, path, ec, "file_size");
+            return;
         }
-        node.bytes = file_size;
-        node.is_completed = true;
+        disk_tree.nodes[node_id].bytes = file_size;
+        disk_tree.nodes[node_id].is_completed = true;
     } else if (fs::is_directory(st)) {
-        node.type = EntryType::Directory;
+        disk_tree.nodes[node_id].type = EntryType::Directory;
+
         fs::directory_iterator it(path, ec);
         if (ec) {
-            report_error(node, errors, path, ec, "open_directory");
-            return node;
+            report_error(disk_tree, node_id, errors, path, ec, "open_directory");
+            return;
         }
 
+        std::uintmax_t total_bytes = 0;
         bool all_ok = true;
+        // Collect direct child IDs locally while recursing so this directory's
+        // slice can be appended contiguously to disk_tree.children afterward.
+        std::vector<NodeId> local_children;
         const fs::directory_iterator end;
+
         while (it != end) {
-            Node child_node = scan_entry(it->path(), errors);
-            node.bytes += child_node.bytes;
-            if (!child_node.is_completed) {
+            const fs::path child_path = it->path();
+            const NodeId child_id = add_node(
+                disk_tree, node_id, child_path.filename().string(), EntryType::Unknown
+            );
+
+            scan_entry_std_fs(disk_tree, child_id, child_path, errors);
+            total_bytes += disk_tree.nodes[child_id].bytes;
+            if (!disk_tree.nodes[child_id].is_completed) {
                 all_ok = false;
             }
-            node.children.push_back(std::make_unique<Node>(std::move(child_node)));
+            local_children.push_back(child_id);
 
             it.increment(ec);
             if (ec) {
-                report_error(node, errors, path, ec, "read_directory");
+                report_error(disk_tree, node_id, errors, path, ec, "read_directory");
                 all_ok = false;
                 break;
             }
         }
 
-        node.is_completed = all_ok;
+        const std::uint32_t offset = static_cast<std::uint32_t>(disk_tree.children.size());
+        disk_tree.children.insert(
+            disk_tree.children.end(), local_children.begin(), local_children.end()
+        );
+        disk_tree.nodes[node_id].children_offset = offset;
+        disk_tree.nodes[node_id].children_count = static_cast<std::uint32_t>(local_children.size());
+        disk_tree.nodes[node_id].bytes = total_bytes;
+        disk_tree.nodes[node_id].is_completed = all_ok;
     } else {
-        node.type = EntryType::Other;
-        node.is_completed = true;
+        disk_tree.nodes[node_id].type = EntryType::Other;
+        disk_tree.nodes[node_id].is_completed = true;
     }
-
-    return node;
 }
 
 #endif
 
 } // namespace
 
-ScanResult scan_path(const fs::path& path) {
+std::filesystem::path DiskTree::full_path(NodeId id) const {
+    if (id >= nodes.size()){
+        return {};
+    }
+
+    std::vector<std::string_view> parts;
+    NodeId cur = id;
+    while (cur != kInvalidNode && nodes[cur].parent_id != kInvalidNode) {
+        parts.push_back(nodes[cur].name);
+        cur = nodes[cur].parent_id;
+    }
+
+    fs::path result = root_path;
+    for (auto it = parts.rbegin(); it != parts.rend(); ++it) {
+        result /= *it;
+    }
+
+    return result;
+ }
+
+ ScanResult scan_path(const fs::path& path) {
+    DiskTree disk_tree;
+    disk_tree.root_path = path;
     std::vector<ScanError> errors;
 #if !defined(_WIN32) && !defined(DISK_TREE_USE_STD_FS)
-    Node node = scan_root_posix(path, errors);
+    scan_root_posix(disk_tree, path, errors);
 #else
-    Node node = scan_entry(path, errors);
+    const NodeId root_id = add_node(disk_tree, kInvalidNode, "", EntryType::Unknown);
+    scan_entry_std_fs(disk_tree, root_id, path, errors);
 #endif
-    return {std::move(node), std::move(errors)};
+    return {std::move(disk_tree), std::move(errors)};
 }
 
-void sort_tree(Node& node) {
-    std::sort(node.children.begin(), node.children.end(), [](const auto& a, const auto& b) {
-        if (a->bytes != b->bytes) {
-            return a->bytes > b->bytes;
+void sort_tree(DiskTree& disk_tree) {
+    // Each directory owns a disjoint slice in disk_tree.children, so a single flat loop suffices.
+    for (const Node& node : disk_tree.nodes) {
+        if (node.children_count <= 1) {
+            continue;
         }
-        return a->path.filename() < b->path.filename();
-    });
-
-    for (auto& child : node.children) {
-        if (child->type == EntryType::Directory) {
-            sort_tree(*child);
-        }
+        auto begin = disk_tree.children.begin() + static_cast<std::ptrdiff_t>(node.children_offset);
+        auto end = begin + static_cast<std::ptrdiff_t>(node.children_count);
+        std::sort(begin, end, [&disk_tree](NodeId a, NodeId b) {
+            const Node& na = disk_tree.nodes[a];
+            const Node& nb = disk_tree.nodes[b];
+            if (na.bytes != nb.bytes) {
+                return na.bytes > nb.bytes;
+            }
+            return na.name < nb.name;
+        });
     }
 }
 
